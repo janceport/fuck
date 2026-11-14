@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixel Sand Hourglass</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/p5.min.js"></script>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b0c10; color: #c9ccd6;
+               font: 13px/1.4 system-ui, sans-serif; overflow: hidden; }
+  body { display: flex; flex-direction: column; align-items: center; }
+  header { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+           justify-content: center; padding: 10px 12px 6px; }
+  button { background: #1a1d26; color: #dfe2ec; border: 1px solid #343949;
+           border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer; }
+  button:hover { background: #242836; }
+  #stats { font-variant-numeric: tabular-nums; color: #9aa0b4; margin-left: 8px; }
+  #stage { flex: 1; min-height: 0; width: 100%; display: flex; justify-content: center; padding: 0 8px 8px; }
+  #stage canvas { height: 100% !important; width: auto !important; max-width: 100%;
+                  image-rendering: pixelated; }
+  #hint { position: fixed; bottom: 14px; left: 0; right: 0; text-align: center;
+          color: #6c7288; pointer-events: none; }
+  #drop { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+          background: rgba(11,12,16,.85); border: 2px dashed #5a6280; font-size: 20px; z-index: 5; }
+  #drop.on { display: flex; }
+</style>
+</head>
+<body>
+<header>
+  <button id="addBtn">Add photos</button>
+  <button id="saveBtn">Save image</button>
+  <button id="clearBtn">Clear</button>
+  <span id="stats"></span>
+  <input id="file" type="file" accept="image/*" multiple hidden>
+</header>
+<div id="stage"></div>
+<div id="hint">Drop photos anywhere</div>
+<div id="drop">Drop photos to turn them into sand</div>
+
+<script>
+/* =====================================================================
+   Pixel Sand Hourglass
+   Each photo -> 64x64 pixels -> 4096 grains of sand with exact colors.
+   Grains run through a falling-sand cellular automaton. Grains that have
+   come to rest in the bottom chamber are "baked" into a static image so
+   only moving grains are simulated each frame.
+   ===================================================================== */
+
+// ---- Configuration --------------------------------------------------
+const W = 320, H = 480;          // simulation grid (cells)
+const S = 2;                     // screen pixels per cell
+const PHOTO = 64;                // photos are downsampled to PHOTO x PHOTO
+const RELEASE_PER_FRAME = 300;   // grains released from the queue per frame
+const STEPS_PER_FRAME = 2;       // automaton steps per frame
+const MAX_ACTIVE = 8000;         // cap on simultaneously simulated grains
+
+// ---- Hourglass geometry (in cells) ----------------------------------
+const CX = W / 2;                // horizontal center
+const TOP = 20, BOT = 460;       // top / bottom inner edge
+const NECK_Y = 240;              // y of the narrowest point
+const WIDE = 130;                // half-width of the chambers
+const NECK = 2.5;                // half-width of the neck
+const STRAIGHT = 60;             // straight wall length before the funnel
+const BAKE_Y = NECK_Y + 4;       // grains only bake below the neck
+
+// Half-width of the glass interior at row y
+function halfWidth(y) {
+  const funnelTop = TOP + STRAIGHT, funnelBot = BOT - STRAIGHT;
+  if (y <= funnelTop || y >= funnelBot) return WIDE;
+  const t = y < NECK_Y ? (NECK_Y - y) / (NECK_Y - funnelTop)
+                       : (y - NECK_Y) / (funnelBot - NECK_Y);
+  return NECK + (WIDE - NECK) * t;
+}
+
+// ---- Simulation state ------------------------------------------------
+// state: 0 empty, 1 moving, 2 settled (baked into the static layer)
+const inside = new Uint8Array(W * H);    // 1 where sand may exist
+const state  = new Uint8Array(W * H);
+const col    = new Uint32Array(W * H);   // packed ABGR color per cell
+const active = new Int32Array(W * H);    // indices of moving grains
+let activeCount = 0;
+
+let pending = [], pendHead = 0;          // colors waiting to be released
+let photos = 0, totalGrains = 0, bakedCount = 0;
+
+// Build the interior mask from the hourglass profile
+for (let y = TOP; y < BOT; y++) {
+  const hw = halfWidth(y + 0.5);
+  for (let x = 0; x < W; x++) {
+    if (Math.abs(x + 0.5 - CX) < hw) inside[y * W + x] = 1;
+  }
+}
+
+// ---- Render layers ---------------------------------------------------
+// Static layer: baked grains. Dynamic layer: redrawn each frame.
+function makeLayer() {
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(W, H);
+  return { c, ctx, img, px: new Uint32Array(img.data.buffer) };
+}
+const statLayer = makeLayer(), dynLayer = makeLayer();
+let staticDirty = false;
+
+// ---- Photo -> grains -------------------------------------------------
+// Center-crop to a square, downsample to 64x64, return packed colors.
+async function photoToColors(file) {
+  const bmp = await createImageBitmap(file);
+  const side = Math.min(bmp.width, bmp.height);
+  const sx = (bmp.width - side) / 2, sy = (bmp.height - side) / 2;
+  const c = document.createElement('canvas');
+  c.width = c.height = PHOTO;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bmp, sx, sy, side, side, 0, 0, PHOTO, PHOTO);
+  const d = ctx.getImageData(0, 0, PHOTO, PHOTO).data;
+  const out = [];
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] < 16) continue;                      // skip transparent pixels
+    out.push((0xFF000000 | (d[i + 2] << 16) | (d[i + 1] << 8) | d[i]) >>> 0);
+  }
+  // Fisher-Yates shuffle: grains fall in random order
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = (Math.random() * (i + 1)) | 0;
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+async function addFiles(files) {
+  for (const f of files) {
+    if (!f.type.startsWith('image/')) continue;
+    try {
+      const colors = await photoToColors(f);
+      // compact the queue before appending
+      if (pendHead > 0) { pending = pending.slice(pendHead); pendHead = 0; }
+      for (const c of colors) pending.push(c);
+      photos++; totalGrains += colors.length;
+    } catch (e) { console.warn('Could not read', f.name, e); }
+  }
+  updateStats();
+}
+
+// ---- Automaton -------------------------------------------------------
+const isFree = i => inside[i] === 1 && state[i] === 0;
+
+// Release queued grains in a small cloud at the top center
+function spawn() {
+  let n = 0;
+  while (n < RELEASE_PER_FRAME && pendHead < pending.length && activeCount < MAX_ACTIVE) {
+    let idx = -1;
+    for (let t = 0; t < 4 && idx < 0; t++) {          // a few tries to find a free cell
+      const x = CX + ((Math.random() * 21) | 0) - 10;
+      const y = TOP + 1 + ((Math.random() * 10) | 0);
+      if (isFree(y * W + x)) idx = y * W + x;
+    }
+    if (idx < 0) break;                               // spawn area is full
+    col[idx] = pending[pendHead++];
+    state[idx] = 1;
+    active[activeCount++] = idx;
+    n++;
+  }
+}
+
+// One automaton step over all moving grains
+function step() {
+  let w = 0;
+  for (let i = 0; i < activeCount; i++) {
+    const idx = active[i];
+    const below = idx + W;
+    let dest = -1;
+    if (isFree(below)) dest = below;
+    else {
+      // blocked: try sliding diagonally, random side first
+      const a = Math.random() < 0.5 ? -1 : 1;
+      if (isFree(below + a)) dest = below + a;
+      else if (isFree(below - a)) dest = below - a;
+    }
+    if (dest >= 0) {
+      col[dest] = col[idx]; state[dest] = 1;
+      col[idx] = 0; state[idx] = 0;
+      active[w++] = dest;
+      continue;
+    }
+    // Can't move. Bake it if it sits below the neck and nothing it rests on
+    // is itself still moving (a moving support would leave it floating).
+    const y = (idx / W) | 0;
+    const supported = y >= BAKE_Y &&
+      state[below] !== 1 && state[below - 1] !== 1 && state[below + 1] !== 1;
+    if (supported) {
+      state[idx] = 2;
+      statLayer.px[idx] = col[idx];
+      staticDirty = true; bakedCount++;
+    } else {
+      active[w++] = idx;                              // keep simulating
+    }
+  }
+  activeCount = w;
+}
+
+// ---- Reset -----------------------------------------------------------
+function clearAll() {
+  state.fill(0); col.fill(0); activeCount = 0;
+  pending = []; pendHead = 0;
+  photos = 0; totalGrains = 0; bakedCount = 0;
+  statLayer.px.fill(0); staticDirty = true;
+  dynLayer.px.fill(0);
+  updateStats();
+}
+
+// ---- UI --------------------------------------------------------------
+const $ = id => document.getElementById(id);
+function updateStats() {
+  const queued = pending.length - pendHead;
+  $('stats').textContent =
+    `Photos: ${photos}  ·  Grains: ${totalGrains.toLocaleString()}` +
+    (queued ? `  ·  falling: ${queued.toLocaleString()} queued` : '');
+}
+$('addBtn').onclick = () => $('file').click();
+$('file').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
+$('clearBtn').onclick = clearAll;
+$('saveBtn').onclick = () => saveCanvas(cnv, 'pixel-sand', 'png');
+
+// Drag and drop (overlay shown while dragging files over the window)
+let dragDepth = 0;
+addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; $('drop').classList.add('on'); });
+addEventListener('dragleave', e => { if (--dragDepth <= 0) { dragDepth = 0; $('drop').classList.remove('on'); } });
+addEventListener('dragover',  e => e.preventDefault());
+addEventListener('drop', e => {
+  e.preventDefault(); dragDepth = 0; $('drop').classList.remove('on');
+  addFiles([...e.dataTransfer.files]);
+});
+
+// ---- p5 ----------------------------------------------------------------
+let cnv;
+function setup() {
+  pixelDensity(1);
+  cnv = createCanvas(W * S, H * S);
+  cnv.parent('stage');
+  updateStats();
+}
+
+function draw() {
+  // 1. simulate
+  spawn();
+  for (let s = 0; s < STEPS_PER_FRAME; s++) step();
+
+  // 2. refresh layers: static only when new grains were baked
+  if (staticDirty) { statLayer.ctx.putImageData(statLayer.img, 0, 0); staticDirty = false; }
+  dynLayer.px.fill(0);
+  for (let i = 0; i < activeCount; i++) dynLayer.px[active[i]] = col[active[i]];
+  dynLayer.ctx.putImageData(dynLayer.img, 0, 0);
+
+  // 3. draw
+  background(11, 12, 16);
+  const ctx = drawingContext;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(statLayer.c, 0, 0, W * S, H * S);
+  ctx.drawImage(dynLayer.c, 0, 0, W * S, H * S);
+  drawHourglass();
+
+  if (frameCount % 10 === 0) updateStats();
+}
+
+// Minimal outline: two glass walls plus top and bottom plates
+function drawHourglass() {
+  noFill(); stroke(190, 196, 215); strokeWeight(2);
+  strokeJoin(ROUND); strokeCap(ROUND);
+  const fy = TOP + STRAIGHT, by = BOT - STRAIGHT;
+  for (const side of [-1, 1]) {
+    const x = d => (CX + side * d) * S;
+    beginShape();
+    vertex(x(WIDE + 0.5), TOP * S);
+    vertex(x(WIDE + 0.5), fy * S);
+    vertex(x(NECK + 0.5), NECK_Y * S);
+    vertex(x(WIDE + 0.5), by * S);
+    vertex(x(WIDE + 0.5), BOT * S);
+    endShape();
+  }
+  strokeWeight(3);
+  line((CX - WIDE - 8) * S, (TOP - 2) * S, (CX + WIDE + 8) * S, (TOP - 2) * S);
+  line((CX - WIDE - 8) * S, (BOT + 2) * S, (CX + WIDE + 8) * S, (BOT + 2) * S);
+}
+</script>
+</body>
+</html>
