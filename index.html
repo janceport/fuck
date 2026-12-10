@@ -16,7 +16,9 @@
   button { background: #1a1d26; color: #dfe2ec; border: 1px solid #343949;
            border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer; }
   button:hover { background: #242836; }
-  #stats { font-variant-numeric: tabular-nums; color: #9aa0b4; margin-left: 8px; }
+  label { display: flex; align-items: center; gap: 6px; color: #9aa0b4; }
+  input[type=range] { width: 90px; }
+  #stats { width: 100%; text-align: center; font-variant-numeric: tabular-nums; color: #9aa0b4; }
   #stage { flex: 1; min-height: 0; width: 100%; display: flex; justify-content: center; padding: 0 8px 8px; }
   #stage canvas { height: 100% !important; width: auto !important; max-width: 100%;
                   image-rendering: pixelated; }
@@ -32,7 +34,11 @@
   <button id="addBtn">Add photos</button>
   <button id="saveBtn">Save image</button>
   <button id="clearBtn">Clear</button>
-  <span id="stats"></span>
+  <label>Seconds per photo
+    <input id="secs" type="range" min="15" max="90" value="30">
+    <span id="secsVal">30</span>
+  </label>
+  <div id="stats"></div>
   <input id="file" type="file" accept="image/*" multiple hidden>
 </header>
 <div id="stage"></div>
@@ -42,26 +48,30 @@
 <script>
 /* =====================================================================
    Pixel Sand Hourglass
-   Each photo -> 64x64 pixels -> 4096 grains of sand with exact colors.
-   Grains run through a falling-sand cellular automaton. Grains that have
-   come to rest in the bottom chamber are "baked" into a static image so
-   only moving grains are simulated each frame.
+   A photo is downsampled to 64x64 and dropped into the top chamber as an
+   intact picture. When it hits the glass (or the pile) it crumples and
+   shatters into 4096 grains, each with its pixel's exact color. Grains
+   run through a falling-sand cellular automaton. A timed gate in the
+   neck lets one photo's worth of sand through every N seconds. Grains
+   that come to rest below the neck are baked into a static image so only
+   moving grains are simulated.
    ===================================================================== */
 
 // ---- Configuration --------------------------------------------------
-const W = 320, H = 480;          // simulation grid (cells)
+const W = 240, H = 480;          // simulation grid (cells)
 const S = 2;                     // screen pixels per cell
 const PHOTO = 64;                // photos are downsampled to PHOTO x PHOTO
-const RELEASE_PER_FRAME = 300;   // grains released from the queue per frame
+const GRAINS_PER_PHOTO = PHOTO * PHOTO;
 const STEPS_PER_FRAME = 2;       // automaton steps per frame
-const MAX_ACTIVE = 8000;         // cap on simultaneously simulated grains
+const MAX_FALL = 7;              // fall-speed counter cap (cells/step = 1 + v>>1)
+let secondsPerPhoto = 30;        // time for one photo's sand to pass the neck
 
 // ---- Hourglass geometry (in cells) ----------------------------------
 const CX = W / 2;                // horizontal center
 const TOP = 20, BOT = 460;       // top / bottom inner edge
-const NECK_Y = 240;              // y of the narrowest point
-const WIDE = 130;                // half-width of the chambers
-const NECK = 2.5;                // half-width of the neck
+const NECK_Y = 240;              // row of the narrowest point (also the timed gate)
+const WIDE = 100;                // half-width of the chambers
+const NECK = 1.0;                // half-width at the neck (2 cells wide)
 const STRAIGHT = 60;             // straight wall length before the funnel
 const BAKE_Y = NECK_Y + 4;       // grains only bake below the neck
 
@@ -79,11 +89,17 @@ function halfWidth(y) {
 const inside = new Uint8Array(W * H);    // 1 where sand may exist
 const state  = new Uint8Array(W * H);
 const col    = new Uint32Array(W * H);   // packed ABGR color per cell
+const vyArr  = new Uint8Array(W * H);    // fall speed counter per grain
+const vxArr  = new Int8Array(W * H);     // sideways burst speed (from shattering)
 const active = new Int32Array(W * H);    // indices of moving grains
+const sorted = new Int32Array(W * H);    // scratch: active, bottom rows first
+const rowCnt = new Int32Array(H), rowPos = new Int32Array(H);
 let activeCount = 0;
 
-let pending = [], pendHead = 0;          // colors waiting to be released
-let photos = 0, totalGrains = 0, bakedCount = 0;
+let queue = [];                          // photos waiting to be dropped
+let sheet = null;                        // the photo currently falling / crumpling
+let photos = 0, totalGrains = 0;
+let tokens = 0;                          // grains the neck gate may still pass
 
 // Build the interior mask from the hourglass profile
 for (let y = TOP; y < BOT; y++) {
@@ -105,97 +121,188 @@ function makeLayer() {
 const statLayer = makeLayer(), dynLayer = makeLayer();
 let staticDirty = false;
 
-// ---- Photo -> grains -------------------------------------------------
-// Center-crop to a square, downsample to 64x64, return packed colors.
-async function photoToColors(file) {
+// ---- Photo -> sprite -------------------------------------------------
+// Center-crop to a square and downsample to 64x64. Returns the sprite
+// canvas plus packed grain colors (0 = transparent pixel).
+async function loadPhoto(file) {
   const bmp = await createImageBitmap(file);
   const side = Math.min(bmp.width, bmp.height);
   const sx = (bmp.width - side) / 2, sy = (bmp.height - side) / 2;
-  const c = document.createElement('canvas');
-  c.width = c.height = PHOTO;
-  const ctx = c.getContext('2d', { willReadFrequently: true });
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = PHOTO;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(bmp, sx, sy, side, side, 0, 0, PHOTO, PHOTO);
   const d = ctx.getImageData(0, 0, PHOTO, PHOTO).data;
-  const out = [];
-  for (let i = 0; i < d.length; i += 4) {
-    if (d[i + 3] < 16) continue;                      // skip transparent pixels
-    out.push((0xFF000000 | (d[i + 2] << 16) | (d[i + 1] << 8) | d[i]) >>> 0);
+  const colors = new Uint32Array(GRAINS_PER_PHOTO);
+  let n = 0;
+  for (let i = 0; i < GRAINS_PER_PHOTO; i++) {
+    if (d[i * 4 + 3] < 16) continue;                  // skip transparent pixels
+    colors[i] = (0xFF000000 | (d[i*4+2] << 16) | (d[i*4+1] << 8) | d[i*4]) >>> 0;
+    n++;
   }
-  // Fisher-Yates shuffle: grains fall in random order
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = (Math.random() * (i + 1)) | 0;
-    [out[i], out[j]] = [out[j], out[i]];
-  }
-  return out;
+  return { cv, colors, n };
 }
 
 async function addFiles(files) {
   for (const f of files) {
     if (!f.type.startsWith('image/')) continue;
     try {
-      const colors = await photoToColors(f);
-      // compact the queue before appending
-      if (pendHead > 0) { pending = pending.slice(pendHead); pendHead = 0; }
-      for (const c of colors) pending.push(c);
-      photos++; totalGrains += colors.length;
+      const p = await loadPhoto(f);
+      queue.push(p); photos++; totalGrains += p.n;
     } catch (e) { console.warn('Could not read', f.name, e); }
   }
   updateStats();
 }
 
-// ---- Automaton -------------------------------------------------------
+// ---- Cell helpers ----------------------------------------------------
 const isFree = i => inside[i] === 1 && state[i] === 0;
 
-// Release queued grains in a small cloud at the top center
-function spawn() {
-  let n = 0;
-  while (n < RELEASE_PER_FRAME && pendHead < pending.length && activeCount < MAX_ACTIVE) {
-    let idx = -1;
-    for (let t = 0; t < 4 && idx < 0; t++) {          // a few tries to find a free cell
-      const x = CX + ((Math.random() * 21) | 0) - 10;
-      const y = TOP + 1 + ((Math.random() * 10) | 0);
-      if (isFree(y * W + x)) idx = y * W + x;
+function addGrain(i, c, vx, vy) {
+  col[i] = c; state[i] = 1; vxArr[i] = vx; vyArr[i] = vy;
+  active[activeCount++] = i;
+}
+function moveGrain(from, to) {
+  col[to] = col[from]; vxArr[to] = vxArr[from]; vyArr[to] = vyArr[from]; state[to] = 1;
+  col[from] = 0; vxArr[from] = 0; vyArr[from] = 0; state[from] = 0;
+}
+
+// ---- The falling photo -----------------------------------------------
+// Does the sprite at (x, y) overlap glass or sand?
+function sheetHits(sh, x, y) {
+  for (let py = 0; py < PHOTO; py++) {
+    const cy = y + py;
+    for (let px = 0; px < PHOTO; px++) {
+      if (!sh.colors[py * PHOTO + px]) continue;
+      if (cy >= H || !isFree(cy * W + x + px)) return true;
     }
-    if (idx < 0) break;                               // spawn area is full
-    col[idx] = pending[pendHead++];
-    state[idx] = 1;
-    active[activeCount++] = idx;
-    n++;
+  }
+  return false;
+}
+
+function launchSheet() {
+  const p = queue[0];
+  const x = CX - PHOTO / 2 + Math.round((Math.random() - 0.5) * 24);
+  const sh = { ...p, x, y: TOP + 1, yf: TOP + 1, v: 0, phase: 'fall', t: 0,
+               seed: Math.random() * 100 };
+  if (sheetHits(sh, x, sh.y)) return;                // chamber too full, wait
+  queue.shift(); sheet = sh;
+}
+
+function updateSheet() {
+  const sh = sheet;
+  if (sh.phase === 'fall') {
+    sh.v = Math.min(sh.v + 0.12, 2.6);               // gravity, capped
+    sh.yf += sh.v;
+    while (sh.y < Math.floor(sh.yf)) {               // move one cell at a time
+      if (sheetHits(sh, sh.x, sh.y + 1)) { sh.phase = 'crumple'; break; }
+      sh.y++;
+    }
+  } else if (++sh.t >= 14) {                         // crumple finished
+    shatter(sh); sheet = null;
   }
 }
 
-// One automaton step over all moving grains
+// Crumple amount 0..1 during the crumple phase
+const crumpleAmt = sh => sh.phase === 'crumple' ? Math.min(sh.t / 14, 1) : 0;
+const SQUASH = 0.2;                                  // how much the photo compresses
+
+// Turn every opaque pixel into a grain, flung sideways a little
+function shatter(sh) {
+  const bottom = sh.y + PHOTO - 1;
+  for (let py = PHOTO - 1; py >= 0; py--) {          // bottom row first
+    const gy = bottom - Math.round((PHOTO - 1 - py) * (1 - SQUASH));
+    for (let px = 0; px < PHOTO; px++) {
+      const c = sh.colors[py * PHOTO + px];
+      if (!c) continue;
+      placeGrain(sh.x + px, gy, c,
+        ((Math.random() * 7) | 0) - 3, (Math.random() * 3) | 0);
+    }
+  }
+}
+
+// Put a grain at (x,y); if that's glass or taken, nudge inward / upward
+function placeGrain(x, y, c, vx, vy) {
+  const inw = x < CX ? 1 : -1;
+  while (x >= 0 && x < W && !inside[y * W + x]) x += inw;   // out of the wall -> inward
+  for (let up = 0; up < 80; up++) {
+    const cy = y - up;
+    if (cy <= TOP) return;
+    for (const dx of [0, inw, -inw]) {
+      const i = cy * W + x + dx;
+      if (isFree(i)) { addGrain(i, c, vx, vy); return; }
+    }
+  }
+}
+
+// ---- Automaton -------------------------------------------------------
+// Try to move the grain at idx one cell down (or diagonally if allowed).
+// Returns the new index, or -1 if blocked. The neck row is a timed gate.
+function stepDown(idx, allowDiag) {
+  const y = (idx / W) | 0;
+  if (y + 1 === NECK_Y && tokens < 1) return -1;     // gate closed
+  const below = idx + W;
+  let dest = -1;
+  if (isFree(below)) dest = below;
+  else if (allowDiag) {                              // slide, random side first
+    const a = Math.random() < 0.5 ? -1 : 1;
+    if (isFree(below + a)) dest = below + a;
+    else if (isFree(below - a)) dest = below - a;
+  }
+  if (dest < 0) return -1;
+  if (y + 1 === NECK_Y) tokens -= 1;
+  moveGrain(idx, dest);
+  return dest;
+}
+
 function step() {
-  let w = 0;
+  // Process bottom rows first so a falling column moves as one: the cell
+  // below is already vacated, so grains in free fall never slide sideways.
+  rowCnt.fill(0);
+  for (let i = 0; i < activeCount; i++) rowCnt[(active[i] / W) | 0]++;
+  let acc = 0;
+  for (let y = H - 1; y >= 0; y--) { rowPos[y] = acc; acc += rowCnt[y]; }
   for (let i = 0; i < activeCount; i++) {
     const idx = active[i];
-    const below = idx + W;
-    let dest = -1;
-    if (isFree(below)) dest = below;
-    else {
-      // blocked: try sliding diagonally, random side first
-      const a = Math.random() < 0.5 ? -1 : 1;
-      if (isFree(below + a)) dest = below + a;
-      else if (isFree(below - a)) dest = below - a;
+    sorted[rowPos[(idx / W) | 0]++] = idx;
+  }
+
+  let w = 0;
+  for (let i = 0; i < activeCount; i++) {
+    let idx = sorted[i];
+
+    // sideways burst left over from the shatter
+    const v = vxArr[idx];
+    if (v !== 0) {
+      const d = v > 0 ? 1 : -1;
+      if (isFree(idx + d)) { moveGrain(idx, idx + d); idx += d; vxArr[idx] = Math.random() < 0.4 ? v - d : v; }
+      else vxArr[idx] = 0;
     }
-    if (dest >= 0) {
-      col[dest] = col[idx]; state[dest] = 1;
-      col[idx] = 0; state[idx] = 0;
-      active[w++] = dest;
-      continue;
+
+    // gravity: faster the longer the grain has been falling
+    const n = 1 + (vyArr[idx] >> 1);
+    let moved = 0;
+    for (let k = 0; k < n; k++) {
+      const dest = stepDown(idx, k === 0);
+      if (dest < 0) break;
+      if (dest !== idx + W) vyArr[dest] = Math.min(vyArr[dest], 1);  // slid: lose speed
+      idx = dest; moved++;
     }
-    // Can't move. Bake it if it sits below the neck and nothing it rests on
-    // is itself still moving (a moving support would leave it floating).
-    const y = (idx / W) | 0;
-    const supported = y >= BAKE_Y &&
-      state[below] !== 1 && state[below - 1] !== 1 && state[below + 1] !== 1;
-    if (supported) {
+    if (moved === n) { if (vyArr[idx] < MAX_FALL) vyArr[idx]++; }
+    else vyArr[idx] = 0;                             // hit something
+
+    if (moved > 0) { active[w++] = idx; continue; }
+
+    // Can't move. Bake it if it sits below the neck and nothing it rests
+    // on is still moving (a moving support would leave it floating).
+    const y = (idx / W) | 0, below = idx + W;
+    if (y >= BAKE_Y && vxArr[idx] === 0 &&
+        state[below] !== 1 && state[below - 1] !== 1 && state[below + 1] !== 1) {
       state[idx] = 2;
       statLayer.px[idx] = col[idx];
-      staticDirty = true; bakedCount++;
+      staticDirty = true;
     } else {
-      active[w++] = idx;                              // keep simulating
+      active[w++] = idx;                             // keep simulating
     }
   }
   activeCount = w;
@@ -203,9 +310,9 @@ function step() {
 
 // ---- Reset -----------------------------------------------------------
 function clearAll() {
-  state.fill(0); col.fill(0); activeCount = 0;
-  pending = []; pendHead = 0;
-  photos = 0; totalGrains = 0; bakedCount = 0;
+  state.fill(0); col.fill(0); vxArr.fill(0); vyArr.fill(0); activeCount = 0;
+  queue = []; sheet = null; tokens = 0;
+  photos = 0; totalGrains = 0;
   statLayer.px.fill(0); staticDirty = true;
   dynLayer.px.fill(0);
   updateStats();
@@ -214,15 +321,18 @@ function clearAll() {
 // ---- UI --------------------------------------------------------------
 const $ = id => document.getElementById(id);
 function updateStats() {
-  const queued = pending.length - pendHead;
+  const waiting = queue.length + (sheet ? 1 : 0);
   $('stats').textContent =
     `Photos: ${photos}  ·  Grains: ${totalGrains.toLocaleString()}` +
-    (queued ? `  ·  falling: ${queued.toLocaleString()} queued` : '');
+    (waiting ? `  ·  ${waiting} dropping / queued` : '');
 }
 $('addBtn').onclick = () => $('file').click();
 $('file').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
 $('clearBtn').onclick = clearAll;
 $('saveBtn').onclick = () => saveCanvas(cnv, 'pixel-sand', 'png');
+$('secs').oninput = e => {
+  secondsPerPhoto = +e.target.value; $('secsVal').textContent = secondsPerPhoto;
+};
 
 // Drag and drop (overlay shown while dragging files over the window)
 let dragDepth = 0;
@@ -244,25 +354,41 @@ function setup() {
 }
 
 function draw() {
-  // 1. simulate
-  spawn();
+  // Neck gate: let GRAINS_PER_PHOTO grains through every secondsPerPhoto
+  const dt = Math.min(deltaTime / 1000, 0.05);
+  tokens = Math.min(tokens + dt * GRAINS_PER_PHOTO / secondsPerPhoto, 4);
+
+  // Send the next photo once the previous one has shattered and mostly drained
+  if (!sheet && queue.length && activeCount < 1500) launchSheet();
+  if (sheet) updateSheet();
   for (let s = 0; s < STEPS_PER_FRAME; s++) step();
 
-  // 2. refresh layers: static only when new grains were baked
+  // Refresh layers: static only when new grains were baked
   if (staticDirty) { statLayer.ctx.putImageData(statLayer.img, 0, 0); staticDirty = false; }
   dynLayer.px.fill(0);
   for (let i = 0; i < activeCount; i++) dynLayer.px[active[i]] = col[active[i]];
   dynLayer.ctx.putImageData(dynLayer.img, 0, 0);
 
-  // 3. draw
   background(11, 12, 16);
   const ctx = drawingContext;
   ctx.imageSmoothingEnabled = false;
   ctx.drawImage(statLayer.c, 0, 0, W * S, H * S);
   ctx.drawImage(dynLayer.c, 0, 0, W * S, H * S);
+  if (sheet) drawSheet(ctx, sheet);
   drawHourglass();
 
   if (frameCount % 10 === 0) updateStats();
+}
+
+// The photo: intact while falling, wobbling and squashing while crumpling
+function drawSheet(ctx, sh) {
+  const t = crumpleAmt(sh);
+  if (t === 0) { ctx.drawImage(sh.cv, sh.x * S, sh.y * S, PHOTO * S, PHOTO * S); return; }
+  const h = PHOTO * (1 - SQUASH * t), bottom = sh.y + PHOTO;
+  for (let i = 0; i < PHOTO; i++) {                  // draw in 1-pixel strips
+    const wob = Math.sin(i * 0.9 + sh.seed) * 2.5 * t * Math.sin(t * Math.PI);
+    ctx.drawImage(sh.cv, i, 0, 1, PHOTO, (sh.x + i) * S, (bottom - h + wob) * S, S, h * S);
+  }
 }
 
 // Minimal outline: two glass walls plus top and bottom plates
