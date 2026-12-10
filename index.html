@@ -189,20 +189,14 @@ function dropPhoto() {
 }
 
 // ---- Automaton -------------------------------------------------------
-// May a resting/moving grain at idx slide diagonally toward side a?
-// Real sand has an angle of repose: a grain only slides off when the
-// neighbouring column is lower by 2 (about 27 degrees), but at a scattered
-// quarter of spots 1 is enough (45 degrees), which makes the slope uneven.
-// Fast grains (impact > 0.5) roll regardless. Deterministic per cell so
-// "can't slide" stays true and the grain can be baked.
-function slideOK(idx, a, impact) {
-  const below = idx + W, t = below + a;
-  if (!isFree(t)) return false;
-  if (!inside[below]) return true;                   // glass under us: slide along it
-  if (impact > 0.5) return true;
-  if ((((idx * 2654435761) >>> 0) >>> 29) < 2) return true;
-  return isFree(t + W);                              // otherwise need a drop of 2
-}
+// May the grain at idx slide diagonally down toward side a? (cell must be free)
+const slideOK = (idx, a) => isFree(idx + W + a);
+
+// A grain with free cells on BOTH sides is a one-grain-wide peak. Real sand
+// never keeps one: it rolls off sideways. Rolling stops (friction) once the
+// grain has a neighbour at its own height, so slopes relax into rounded
+// heaps of about 27-30 degrees instead of sharp 45+ degree cones.
+const isPeak = idx => isFree(idx - 1) && isFree(idx + 1);
 
 // Truly at rest: can't move, and nothing it depends on is still moving
 function restStable(idx) {
@@ -210,11 +204,14 @@ function restStable(idx) {
   if (isFree(below) || state[below] === 1) return false;
   for (const a of [-1, 1]) {
     const t = below + a;
-    if (state[t] === 1) return false;
-    if (isFree(t)) {
-      if (slideOK(idx, a, 0) || state[t + W] === 1) return false;
-    }
+    if (state[t] === 1 || isFree(t)) return false;   // could still slide, or waits on a moving grain
   }
+  const l = idx - 1, r = idx + 1;
+  if (isFree(l) && isFree(r)) return false;          // a lone peak keeps rolling
+  // With one side open, the other side must already be baked (or glass), so
+  // this grain can never turn into a peak after it is frozen.
+  if (isFree(l) && inside[r] && state[r] !== 2) return false;
+  if (isFree(r) && inside[l] && state[l] !== 2) return false;
   return true;
 }
 
@@ -235,9 +232,9 @@ function step() {
     let idx = sorted[i];
     let vx = vxF[idx], vy = vyF[idx], ax = axF[idx], ay = ayF[idx];
 
-    // gravity; a grain whose support vanished, or that can slide off its slope, gets a small kick
+    // gravity; a grain whose support vanished, or that can slide or roll off, gets a small kick
     vy = Math.min(vy + G, VMAX);
-    if (vy < KICK && (isFree(idx + W) || slideOK(idx, -1, 0) || slideOK(idx, 1, 0))) vy = KICK;
+    if (vy < KICK && (isFree(idx + W) || slideOK(idx, -1) || slideOK(idx, 1) || isPeak(idx))) vy = KICK;
     ay += vy; const ny = ay | 0; ay -= ny;           // whole cells to fall this step
     ax += vx; let nx = ax | 0; ax -= nx;             // whole cells sideways
     const steps = Math.max(ny, nx < 0 ? -nx : nx);
@@ -256,25 +253,26 @@ function step() {
         if (gate && tokens < 1) { vy = 0.9; ay = 0.9; landed = true; continue; }  // wait at the gate
         let dest = -1, a = 0;
         if (isFree(below)) dest = below;
-        else if (state[below] === 1 && vyF[below] > 0.3) {   // trailing a grain that is still falling: just follow it
+        else if (state[below] === 1 && vyF[below] > 0.3 && isFree(below + W)) {   // trailing a grain that is still falling: just follow it
           vy = vyF[below]; continue;
         } else {                                     // blocked: roll off, random side first
           a = Math.random() < 0.5 ? -1 : 1;
-          if (slideOK(idx, a, vy)) dest = below + a;
-          else if (slideOK(idx, -a, vy)) { a = -a; dest = below + a; }
+          if (slideOK(idx, a)) dest = below + a;
+          else if (slideOK(idx, -a)) { a = -a; dest = below + a; }
         }
         if (dest >= 0) {
           if (gate) { tokens -= 1; vy = Math.max(vy, KICK); vx = 0; ax = 0; }  // straight through the neck
           if (dest !== below) { vx += a * vy * 0.35; vy *= 0.5; }   // deflected: part of the fall becomes sideways speed
           moveCell(idx, dest); idx = dest; moved = true;
         } else {                                     // landed: splash sideways, stop
-          if (vy > 0.4) vx += (Math.random() - 0.5) * vy * 0.8;
+          if (vy > 0.4) vx += (Math.random() - 0.5) * vy * 1.2;
           vy = 0; ay = 0; landed = true;
+          if (isPeak(idx)) vx += (Math.random() < 0.5 ? -1 : 1) * 0.45;   // roll off a ridge
         }
       }
     }
     vx = Math.max(-0.6, Math.min(0.6, vx));
-    if (landed) { vx *= 0.85; if (vx < 0.04 && vx > -0.04) vx = 0; }   // friction on the ground
+    if (landed) { vx *= 0.9; if (vx < 0.04 && vx > -0.04) vx = 0; }   // friction on the ground
     else vx *= 0.97;                                                    // a little air drag
     vxF[idx] = vx; vyF[idx] = vy; axF[idx] = ax; ayF[idx] = ay;
 
@@ -341,7 +339,9 @@ function draw() {
   tokens = Math.min(tokens + dt * GRAINS_PER_PHOTO / secondsPerPhoto, 4);
 
   // Send the next photo once the previous one has mostly drained
-  if (queue.length && activeCount < 900) dropPhoto();
+  let above = 0;                                       // moving grains still above the neck
+  for (let i = 0; i < activeCount; i++) if (active[i] < NECK_Y * W) above++;
+  if (queue.length && above < 900) dropPhoto();
   for (let s = 0; s < STEPS_PER_FRAME; s++) step();
 
   // Refresh layers: static only when new grains were baked
