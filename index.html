@@ -48,13 +48,14 @@
 <script>
 /* =====================================================================
    Pixel Sand Hourglass
-   A photo is downsampled to 64x64 and dropped into the top chamber as an
-   intact picture. When it hits the glass (or the pile) it crumples and
-   shatters into 4096 grains, each with its pixel's exact color. Grains
-   run through a falling-sand cellular automaton. A timed gate in the
-   neck lets one photo's worth of sand through every N seconds. Grains
-   that come to rest below the neck are baked into a static image so only
-   moving grains are simulated.
+   A photo is downsampled to 64x64 and appears at the top as 4096 grains
+   laid out as the picture, all released together. They fall in unison and
+   each one collides when it reaches the glass or the pile, so the picture
+   breaks apart naturally. Grains have real velocity (gravity, sideways
+   scatter on impact, friction) on top of a falling-sand cellular
+   automaton. A timed gate in the neck passes one photo's worth of sand
+   every N seconds. Grains at rest below the neck are baked into a static
+   image so only moving grains are simulated.
    ===================================================================== */
 
 // ---- Configuration --------------------------------------------------
@@ -63,7 +64,9 @@ const S = 2;                     // screen pixels per cell
 const PHOTO = 64;                // photos are downsampled to PHOTO x PHOTO
 const GRAINS_PER_PHOTO = PHOTO * PHOTO;
 const STEPS_PER_FRAME = 2;       // automaton steps per frame
-const MAX_FALL = 7;              // fall-speed counter cap (cells/step = 1 + v>>1)
+const G = 0.01;                  // gravity (cells / step^2)
+const VMAX = 1.3;                // terminal speed (cells / step); <~1.3 keeps the stream continuous
+const KICK = 0.8;                // speed a resting grain gets when its support disappears
 let secondsPerPhoto = 30;        // time for one photo's sand to pass the neck
 
 // ---- Hourglass geometry (in cells) ----------------------------------
@@ -89,15 +92,14 @@ function halfWidth(y) {
 const inside = new Uint8Array(W * H);    // 1 where sand may exist
 const state  = new Uint8Array(W * H);
 const col    = new Uint32Array(W * H);   // packed ABGR color per cell
-const vyArr  = new Uint8Array(W * H);    // fall speed counter per grain
-const vxArr  = new Int8Array(W * H);     // sideways burst speed (from shattering)
+const vxF = new Float32Array(W * H), vyF = new Float32Array(W * H);  // velocity (cells/step)
+const axF = new Float32Array(W * H), ayF = new Float32Array(W * H);  // sub-cell remainders
 const active = new Int32Array(W * H);    // indices of moving grains
 const sorted = new Int32Array(W * H);    // scratch: active, bottom rows first
 const rowCnt = new Int32Array(H), rowPos = new Int32Array(H);
 let activeCount = 0;
 
 let queue = [];                          // photos waiting to be dropped
-let sheet = null;                        // the photo currently falling / crumpling
 let photos = 0, totalGrains = 0;
 let tokens = 0;                          // grains the neck gate may still pass
 
@@ -158,101 +160,62 @@ async function addFiles(files) {
 // ---- Cell helpers ----------------------------------------------------
 const isFree = i => inside[i] === 1 && state[i] === 0;
 
-function addGrain(i, c, vx, vy) {
-  col[i] = c; state[i] = 1; vxArr[i] = vx; vyArr[i] = vy;
+function addGrain(i, c) {
+  col[i] = c; state[i] = 1;
+  vxF[i] = vyF[i] = axF[i] = ayF[i] = 0;
   active[activeCount++] = i;
 }
-function moveGrain(from, to) {
-  col[to] = col[from]; vxArr[to] = vxArr[from]; vyArr[to] = vyArr[from]; state[to] = 1;
-  col[from] = 0; vxArr[from] = 0; vyArr[from] = 0; state[from] = 0;
+// Move only the cell contents; velocities are carried by the caller
+function moveCell(from, to) {
+  col[to] = col[from]; state[to] = 1;
+  col[from] = 0; state[from] = 0;
 }
 
-// ---- The falling photo -----------------------------------------------
-// Does the sprite at (x, y) overlap glass or sand?
-function sheetHits(sh, x, y) {
-  for (let py = 0; py < PHOTO; py++) {
-    const cy = y + py;
-    for (let px = 0; px < PHOTO; px++) {
-      if (!sh.colors[py * PHOTO + px]) continue;
-      if (cy >= H || !isFree(cy * W + x + px)) return true;
-    }
-  }
-  return false;
-}
-
-function launchSheet() {
+// ---- Dropping a photo ------------------------------------------------
+// The photo appears near the top as grains laid out exactly like the
+// picture. They all start at rest together and fall in unison.
+function dropPhoto() {
   const p = queue[0];
-  const x = CX - PHOTO / 2 + Math.round((Math.random() - 0.5) * 24);
-  const sh = { ...p, x, y: TOP + 1, yf: TOP + 1, v: 0, phase: 'fall', t: 0,
-               seed: Math.random() * 100 };
-  if (sheetHits(sh, x, sh.y)) return;                // chamber too full, wait
-  queue.shift(); sheet = sh;
-}
-
-function updateSheet() {
-  const sh = sheet;
-  if (sh.phase === 'fall') {
-    sh.v = Math.min(sh.v + 0.12, 2.6);               // gravity, capped
-    sh.yf += sh.v;
-    while (sh.y < Math.floor(sh.yf)) {               // move one cell at a time
-      if (sheetHits(sh, sh.x, sh.y + 1)) { sh.phase = 'crumple'; break; }
-      sh.y++;
-    }
-  } else if (++sh.t >= 14) {                         // crumple finished
-    shatter(sh); sheet = null;
-  }
-}
-
-// Crumple amount 0..1 during the crumple phase
-const crumpleAmt = sh => sh.phase === 'crumple' ? Math.min(sh.t / 14, 1) : 0;
-const SQUASH = 0.2;                                  // how much the photo compresses
-
-// Turn every opaque pixel into a grain, flung sideways a little
-function shatter(sh) {
-  const bottom = sh.y + PHOTO - 1;
-  for (let py = PHOTO - 1; py >= 0; py--) {          // bottom row first
-    const gy = bottom - Math.round((PHOTO - 1 - py) * (1 - SQUASH));
+  const x0 = CX - PHOTO / 2 + Math.round((Math.random() - 0.5) * 24), y0 = TOP + 2;
+  for (let py = 0; py < PHOTO; py++)
+    for (let px = 0; px < PHOTO; px++)
+      if (p.colors[py * PHOTO + px] && !isFree((y0 + py) * W + x0 + px)) return;  // no room yet
+  queue.shift();
+  for (let py = 0; py < PHOTO; py++)
     for (let px = 0; px < PHOTO; px++) {
-      const c = sh.colors[py * PHOTO + px];
-      if (!c) continue;
-      placeGrain(sh.x + px, gy, c,
-        ((Math.random() * 7) | 0) - 3, (Math.random() * 3) | 0);
+      const c = p.colors[py * PHOTO + px];
+      if (c) { const i = (y0 + py) * W + x0 + px; addGrain(i, c); vyF[i] = KICK; }  // identical start speed: unison
     }
-  }
-}
-
-// Put a grain at (x,y); if that's glass or taken, nudge inward / upward
-function placeGrain(x, y, c, vx, vy) {
-  const inw = x < CX ? 1 : -1;
-  while (x >= 0 && x < W && !inside[y * W + x]) x += inw;   // out of the wall -> inward
-  for (let up = 0; up < 80; up++) {
-    const cy = y - up;
-    if (cy <= TOP) return;
-    for (const dx of [0, inw, -inw]) {
-      const i = cy * W + x + dx;
-      if (isFree(i)) { addGrain(i, c, vx, vy); return; }
-    }
-  }
 }
 
 // ---- Automaton -------------------------------------------------------
-// Try to move the grain at idx one cell down (or diagonally if allowed).
-// Returns the new index, or -1 if blocked. The neck row is a timed gate.
-function stepDown(idx, allowDiag) {
-  const y = (idx / W) | 0;
-  if (y + 1 === NECK_Y && tokens < 1) return -1;     // gate closed
+// May a resting/moving grain at idx slide diagonally toward side a?
+// Real sand has an angle of repose: a grain only slides off when the
+// neighbouring column is lower by 2 (about 27 degrees), but at a scattered
+// quarter of spots 1 is enough (45 degrees), which makes the slope uneven.
+// Fast grains (impact > 0.5) roll regardless. Deterministic per cell so
+// "can't slide" stays true and the grain can be baked.
+function slideOK(idx, a, impact) {
+  const below = idx + W, t = below + a;
+  if (!isFree(t)) return false;
+  if (!inside[below]) return true;                   // glass under us: slide along it
+  if (impact > 0.5) return true;
+  if ((((idx * 2654435761) >>> 0) >>> 29) < 2) return true;
+  return isFree(t + W);                              // otherwise need a drop of 2
+}
+
+// Truly at rest: can't move, and nothing it depends on is still moving
+function restStable(idx) {
   const below = idx + W;
-  let dest = -1;
-  if (isFree(below)) dest = below;
-  else if (allowDiag) {                              // slide, random side first
-    const a = Math.random() < 0.5 ? -1 : 1;
-    if (isFree(below + a)) dest = below + a;
-    else if (isFree(below - a)) dest = below - a;
+  if (isFree(below) || state[below] === 1) return false;
+  for (const a of [-1, 1]) {
+    const t = below + a;
+    if (state[t] === 1) return false;
+    if (isFree(t)) {
+      if (slideOK(idx, a, 0) || state[t + W] === 1) return false;
+    }
   }
-  if (dest < 0) return -1;
-  if (y + 1 === NECK_Y) tokens -= 1;
-  moveGrain(idx, dest);
-  return dest;
+  return true;
 }
 
 function step() {
@@ -270,39 +233,56 @@ function step() {
   let w = 0;
   for (let i = 0; i < activeCount; i++) {
     let idx = sorted[i];
+    let vx = vxF[idx], vy = vyF[idx], ax = axF[idx], ay = ayF[idx];
 
-    // sideways burst left over from the shatter
-    const v = vxArr[idx];
-    if (v !== 0) {
-      const d = v > 0 ? 1 : -1;
-      if (isFree(idx + d)) { moveGrain(idx, idx + d); idx += d; vxArr[idx] = Math.random() < 0.4 ? v - d : v; }
-      else vxArr[idx] = 0;
+    // gravity; a grain whose support just vanished gets a small kick
+    vy = Math.min(vy + G, VMAX);
+    if (vy < KICK && isFree(idx + W)) vy = KICK;
+    ay += vy; const ny = ay | 0; ay -= ny;           // whole cells to fall this step
+    ax += vx; let nx = ax | 0; ax -= nx;             // whole cells sideways
+    const steps = Math.max(ny, nx < 0 ? -nx : nx);
+
+    let moved = false, landed = false;
+    for (let s = 0; s < steps; s++) {
+      // sideways drift (momentum from impacts)
+      if (nx !== 0 && s < (nx < 0 ? -nx : nx)) {
+        const d = nx > 0 ? 1 : -1;
+        if (isFree(idx + d)) { moveCell(idx, idx + d); idx += d; moved = true; }
+        else { vx = 0; ax = 0; nx = 0; }
+      }
+      // falling
+      if (s < ny && !landed) {
+        const y = (idx / W) | 0, below = idx + W, gate = (y + 1 === NECK_Y);
+        if (gate && tokens < 1) { vy = 0.9; ay = 0.9; landed = true; continue; }  // wait at the gate
+        let dest = -1, a = 0;
+        if (isFree(below)) dest = below;
+        else {                                       // blocked: roll off, random side first
+          a = Math.random() < 0.5 ? -1 : 1;
+          if (slideOK(idx, a, vy)) dest = below + a;
+          else if (slideOK(idx, -a, vy)) { a = -a; dest = below + a; }
+        }
+        if (dest >= 0) {
+          if (gate) { tokens -= 1; vy = Math.max(vy, KICK); vx = 0; ax = 0; }  // straight through the neck
+          if (dest !== below) { vx += a * vy * 0.35; vy *= 0.5; }   // deflected: part of the fall becomes sideways speed
+          moveCell(idx, dest); idx = dest; moved = true;
+        } else {                                     // landed: splash sideways, stop
+          if (vy > 0.4) vx += (Math.random() - 0.5) * vy * 0.8;
+          vy = 0; ay = 0; landed = true;
+        }
+      }
     }
+    vx = Math.max(-0.6, Math.min(0.6, vx));
+    if (landed) { vx *= 0.85; if (vx < 0.04 && vx > -0.04) vx = 0; }   // friction on the ground
+    else vx *= 0.97;                                                    // a little air drag
+    vxF[idx] = vx; vyF[idx] = vy; axF[idx] = ax; ayF[idx] = ay;
 
-    // gravity: faster the longer the grain has been falling
-    const n = 1 + (vyArr[idx] >> 1);
-    let moved = 0;
-    for (let k = 0; k < n; k++) {
-      const dest = stepDown(idx, k === 0);
-      if (dest < 0) break;
-      if (dest !== idx + W) vyArr[dest] = Math.min(vyArr[dest], 1);  // slid: lose speed
-      idx = dest; moved++;
-    }
-    if (moved === n) { if (vyArr[idx] < MAX_FALL) vyArr[idx]++; }
-    else vyArr[idx] = 0;                             // hit something
-
-    if (moved > 0) { active[w++] = idx; continue; }
-
-    // Can't move. Bake it if it sits below the neck and nothing it rests
-    // on is still moving (a moving support would leave it floating).
-    const y = (idx / W) | 0, below = idx + W;
-    if (y >= BAKE_Y && vxArr[idx] === 0 &&
-        state[below] !== 1 && state[below - 1] !== 1 && state[below + 1] !== 1) {
+    // Bake grains that are truly at rest below the neck into the static layer
+    if (!moved && vx === 0 && ((idx / W) | 0) >= BAKE_Y && restStable(idx)) {
       state[idx] = 2;
       statLayer.px[idx] = col[idx];
       staticDirty = true;
     } else {
-      active[w++] = idx;                             // keep simulating
+      active[w++] = idx;
     }
   }
   activeCount = w;
@@ -310,8 +290,8 @@ function step() {
 
 // ---- Reset -----------------------------------------------------------
 function clearAll() {
-  state.fill(0); col.fill(0); vxArr.fill(0); vyArr.fill(0); activeCount = 0;
-  queue = []; sheet = null; tokens = 0;
+  state.fill(0); col.fill(0); activeCount = 0;
+  queue = []; tokens = 0;
   photos = 0; totalGrains = 0;
   statLayer.px.fill(0); staticDirty = true;
   dynLayer.px.fill(0);
@@ -321,10 +301,10 @@ function clearAll() {
 // ---- UI --------------------------------------------------------------
 const $ = id => document.getElementById(id);
 function updateStats() {
-  const waiting = queue.length + (sheet ? 1 : 0);
+  const waiting = queue.length;
   $('stats').textContent =
     `Photos: ${photos}  ·  Grains: ${totalGrains.toLocaleString()}` +
-    (waiting ? `  ·  ${waiting} dropping / queued` : '');
+    (waiting ? `  ·  ${waiting} queued` : '');
 }
 $('addBtn').onclick = () => $('file').click();
 $('file').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
@@ -358,9 +338,8 @@ function draw() {
   const dt = Math.min(deltaTime / 1000, 0.05);
   tokens = Math.min(tokens + dt * GRAINS_PER_PHOTO / secondsPerPhoto, 4);
 
-  // Send the next photo once the previous one has shattered and mostly drained
-  if (!sheet && queue.length && activeCount < 1500) launchSheet();
-  if (sheet) updateSheet();
+  // Send the next photo once the previous one has mostly drained
+  if (queue.length && activeCount < 900) dropPhoto();
   for (let s = 0; s < STEPS_PER_FRAME; s++) step();
 
   // Refresh layers: static only when new grains were baked
@@ -374,21 +353,9 @@ function draw() {
   ctx.imageSmoothingEnabled = false;
   ctx.drawImage(statLayer.c, 0, 0, W * S, H * S);
   ctx.drawImage(dynLayer.c, 0, 0, W * S, H * S);
-  if (sheet) drawSheet(ctx, sheet);
   drawHourglass();
 
   if (frameCount % 10 === 0) updateStats();
-}
-
-// The photo: intact while falling, wobbling and squashing while crumpling
-function drawSheet(ctx, sh) {
-  const t = crumpleAmt(sh);
-  if (t === 0) { ctx.drawImage(sh.cv, sh.x * S, sh.y * S, PHOTO * S, PHOTO * S); return; }
-  const h = PHOTO * (1 - SQUASH * t), bottom = sh.y + PHOTO;
-  for (let i = 0; i < PHOTO; i++) {                  // draw in 1-pixel strips
-    const wob = Math.sin(i * 0.9 + sh.seed) * 2.5 * t * Math.sin(t * Math.PI);
-    ctx.drawImage(sh.cv, i, 0, 1, PHOTO, (sh.x + i) * S, (bottom - h + wob) * S, S, h * S);
-  }
 }
 
 // Minimal outline: two glass walls plus top and bottom plates
