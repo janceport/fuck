@@ -235,9 +235,9 @@ function step() {
     let idx = sorted[i];
     let vx = vxF[idx], vy = vyF[idx], ax = axF[idx], ay = ayF[idx];
 
-    // gravity; a grain whose support just vanished gets a small kick
+    // gravity; a grain whose support vanished, or that can slide off its slope, gets a small kick
     vy = Math.min(vy + G, VMAX);
-    if (vy < KICK && isFree(idx + W)) vy = KICK;
+    if (vy < KICK && (isFree(idx + W) || slideOK(idx, -1, 0) || slideOK(idx, 1, 0))) vy = KICK;
     ay += vy; const ny = ay | 0; ay -= ny;           // whole cells to fall this step
     ax += vx; let nx = ax | 0; ax -= nx;             // whole cells sideways
     const steps = Math.max(ny, nx < 0 ? -nx : nx);
@@ -256,7 +256,9 @@ function step() {
         if (gate && tokens < 1) { vy = 0.9; ay = 0.9; landed = true; continue; }  // wait at the gate
         let dest = -1, a = 0;
         if (isFree(below)) dest = below;
-        else {                                       // blocked: roll off, random side first
+        else if (state[below] === 1 && vyF[below] > 0.3) {   // trailing a grain that is still falling: just follow it
+          vy = vyF[below]; continue;
+        } else {                                     // blocked: roll off, random side first
           a = Math.random() < 0.5 ? -1 : 1;
           if (slideOK(idx, a, vy)) dest = below + a;
           else if (slideOK(idx, -a, vy)) { a = -a; dest = below + a; }
